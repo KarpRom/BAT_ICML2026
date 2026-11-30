@@ -319,3 +319,20 @@ runs:
     config: configs/as20k/as20k_cgp_config.yaml
     init: run:c5_explicit
     time: "00:20:00"
+
+  # 2.5k steps: SDPA 37.17 (seeds 32 / 33: 37.165 / 37.173, noise ~0.01), explicit attention 37.21
+  # (BAT_base 37.23). Confirm at 25k steps against c1_lowlr_frozen (SDPA, 37.07).
+  # Explicit attention 2.41 it/s (vs 2.95 SDPA): 25k steps ~2h55.
+  - name: c5_explicit_long
+    kind: pretrain
+    config: configs/ssl_as2m_continue.yaml
+    gpus: 1
+    overrides: {lr: 1.0e-5, ema_decay_start: 1.0, ema_decay_end: 1.0, explicit_attn: true,
+                batch_size: 12, grad_accumulation_steps: 2}
+    time: "03:20:00"
+
+  - name: c5_explicit_long_as20k_cgp
+    kind: finetune
+    config: configs/as20k/as20k_cgp_config.yaml
+    init: run:c5_explicit_long
+    time: "00:25:00"
