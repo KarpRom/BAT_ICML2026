@@ -59,7 +59,9 @@ def load_env_script(path: Path) -> None:
                          capture_output=True, cwd=REPO)
     for item in res.stdout.split(b"\0"):
         k, sep, v = item.decode(errors="replace").partition("=")
-        if sep and not k.startswith(("BASH_FUNC_", "_")):
+        # module state stays out: jobs inherit os.environ (--export=ALL), and LOADEDMODULES without
+        # its _LMFILES_ makes the job's `module purge` fail ("environment state is inconsistent")
+        if sep and not k.startswith(("BASH_FUNC_", "_", "MODULE", "LMOD")) and k != "LOADEDMODULES":
             os.environ[k] = v
 
 
