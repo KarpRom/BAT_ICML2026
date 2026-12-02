@@ -336,3 +336,24 @@ runs:
     config: configs/as20k/as20k_cgp_config.yaml
     init: run:c5_explicit_long
     time: "00:25:00"
+
+  # c5_explicit_long: 37.10 (SDPA 37.07): the attention kernel is not the cause. No bug found
+  # (export, batch, attention, data, code = upstream): continuing BAT costs ~0.15 CGP whatever the
+  # recipe. Control for every variant: c1_lowlr_frozen's recipe (lr 1e-5, frozen teacher, SDPA).
+
+  # ---------------- Variants on the control recipe (compare to c1_lowlr_frozen: 37.07 AS-20k CGP).
+  # Frozen teacher: the EMA export is BAT_base itself, so only the student is evaluated.
+  # AUG: filter + noise on each student view (data/ssl_augment.py); on the old recipe it gave
+  # +0.21 student / +0.08 EMA over c0_cont. The aug run took 2h14 for 25k steps.
+  - name: aug_ctrl
+    kind: pretrain
+    config: configs/ssl_as2m_continue.yaml
+    gpus: 1
+    overrides: {lr: 1.0e-5, ema_decay_start: 1.0, ema_decay_end: 1.0, wave_aug: true}
+    time: "02:35:00"
+
+  - name: aug_ctrl_as20k_cgp
+    kind: finetune
+    config: configs/as20k/as20k_cgp_config.yaml
+    init: run:aug_ctrl
+    time: "00:20:00"
