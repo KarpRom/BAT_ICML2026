@@ -149,15 +149,24 @@ class SSLDataTransforms(nn.Module):
         args:
             x: batch of waveforms (batch_size, wave_length)
         """
+        return self.views(self.features(x), num_views=num_views, mask_ratio=mask_ratio)
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        """Waveforms (B, wave_length) -> normalized log-mel spectrograms (B, 1, T, F) in [0, 1]."""
         # if you don't add the channel, db uses batch statistics and you get non-reproducible results
         x = self.mel(x).unsqueeze(1)  # B, 1, F, T
         x = self.db(x)  # B, 1, F, T
         x = self.minmax_normalize(x)  # B, 1, F, T
         x = F.pad(x, (0, self.time_frame_size - x.shape[3]))  # B, 1, F, T=time_frames_size
+        return x.transpose(2, 3)
+
+    def views(self, x: torch.Tensor, num_views: int = 1, mask_ratio: float = 0) -> Tuple[
+        torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
+        """Spectrograms (B, 1, T, F) -> num_views masked copies of each (B * num_views, 1, T, F)."""
         # each entry is repeated num_views times before the next entry
-        x = x.repeat_interleave(num_views, dim=0)  # B * num_views, 1, F, T
+        x = x.repeat_interleave(num_views, dim=0)  # B * num_views, 1, T, F
         mask_info = self.inverse_block_mask(batch_size=x.shape[0], mask_ratio=mask_ratio) if mask_ratio > 0 else None
-        return x.transpose(2, 3), mask_info
+        return x, mask_info
 
     def minmax_normalize(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape  # B, 1, F, T

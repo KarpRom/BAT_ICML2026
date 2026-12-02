@@ -4,6 +4,7 @@ __version__ = "1.0.0"
 
 import os
 import gc
+import random
 import time
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,20 @@ class ReplaySampler(torch.utils.data.Sampler):
         return self.per_rank
 
 
+def mix_with_partner(spec: torch.Tensor, patch_size: int, window: int = 240) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SSLAM stage-2 mixing (github ta012/SSLAM, EAT_pretraining.py): each clip is mixed with the previous
+    one in the batch by an element-wise max of the spectrograms, except in two random `window`-frame
+    windows where only the clip itself is kept. spec: (B, 1, T, F) in [0, 1] (0 = floor, so max keeps it).
+    Returns the mixtures (B, 1, T, F) and the time patches inside the windows (T // patch_size,) bool."""
+    n_frames = spec.shape[2]
+    start_1 = random.randrange(0, 501, patch_size)  # SSLAM's ranges, on the patch grid (240 = 15 patches)
+    start_2 = random.randrange(start_1 + window, n_frames - 1 - window, patch_size)
+    clean_only = torch.zeros(n_frames, dtype=torch.bool, device=spec.device)
+    clean_only[start_1:start_1 + window] = clean_only[start_2:start_2 + window] = True
+    partner = spec.roll(1, dims=0).masked_fill(clean_only[:, None], 0.)
+    return torch.maximum(spec, partner), clean_only[::patch_size]
+
+
 def ssl_train_step(student: torch.nn.Module,
                    teacher: torch.nn.Module,
                    x: torch.Tensor,
@@ -97,21 +112,33 @@ def ssl_train_step(student: torch.nn.Module,
                    device: int = 0,
                    accumulation_steps: int = 1,
                    is_accumulating: bool = False,
-                   wave_augment: Optional[torch.nn.Module] = None) -> Tuple[float, float]:
+                   wave_augment: Optional[torch.nn.Module] = None,
+                   srl_weight: float = 0.,
+                   patch_size: int = 16) -> Tuple[float, float, float]:
     """
     Executes a single step of Self-Supervised Learning (SSL) pretraining.
     Computes global and local representation losses between the student and teacher networks,
     performs backpropagation, and updates the teacher via Exponential Moving Average (EMA).
     wave_augment: applied to each student view's waveform (the teacher keeps the clean clip).
+    srl_weight > 0: SSLAM's source retention loss. The batch becomes its B clean clips + their B mixtures
+    (mix_with_partner); every input regresses the teacher's targets on that same input, and the mixtures
+    also regress 0.5 * (own clip + hybrid), hybrid = own clip's targets inside the clean-only windows and
+    the partner's outside (SSLAM's mixed_target, with the partner's full-clip targets).
     """
     with torch.no_grad():
         # x_views.shape = (V=batch_size*views, 1, T, F)
         if wave_augment is not None:  # same view order as repeat_interleave in data_transforms
             x_views, mask_info = data_transforms(wave_augment(x.repeat_interleave(num_views, dim=0)),
                                                  num_views=1, mask_ratio=mask_ratio)
+            x_target, _ = data_transforms(x, num_views=1, mask_ratio=0)  # Get clean target
+        elif srl_weight > 0:
+            x_target = data_transforms.features(x)
+            mixtures, clean_only = mix_with_partner(x_target, patch_size)
+            x_target = torch.cat([x_target, mixtures], dim=0)  # 2B: clean clips, then their mixtures
+            x_views, mask_info = data_transforms.views(x_target, num_views, mask_ratio=mask_ratio)
         else:
             x_views, mask_info = data_transforms(x, num_views, mask_ratio=mask_ratio)
-        x_target, _ = data_transforms(x, num_views=1, mask_ratio=0)  # Get clean target
+            x_target, _ = data_transforms(x, num_views=1, mask_ratio=0)  # Get clean target
 
     # we don't need to synchronize devices during gradient accumulation
     sync_context = student.no_sync() if is_accumulating else contextlib.nullcontext()
@@ -126,13 +153,24 @@ def ssl_train_step(student: torch.nn.Module,
         student_patch_tokens = student_patch_tokens.float()
         mask = mask_info['mask'].float().to(device, non_blocking=True)
 
+        srl_loss = torch.zeros((), device=student_patch_tokens.device)
+        if srl_weight > 0:
+            clean = teacher_patch_tokens[:teacher_patch_tokens.shape[0] // 2].float()  # (B, N, D)
+            # tokens are time-major (index t * num_freq_patches + f): expand the clean-only time patches
+            own = clean_only.repeat_interleave(clean.shape[1] // clean_only.shape[0])[None, :, None]
+            srl_target = 0.5 * (clean + torch.where(own, clean, clean.roll(1, dims=0)))
+            srl_target = srl_target.repeat_interleave(num_views, dim=0)
+            n_mixed = srl_target.shape[0]  # the mixtures' views come last (x_target = [clean, mixtures])
+            srl_loss = ((student_patch_tokens[-n_mixed:] - srl_target).pow(2.).mean(dim=2) * mask[-n_mixed:]).sum() \
+                / mask[-n_mixed:].sum()
+
         teacher_patch_tokens = teacher_patch_tokens.repeat_interleave(num_views, dim=0).float()
         teacher_cls_tokens = teacher_patch_tokens.mean(dim=1)
 
         global_loss = (student_cls_tokens - teacher_cls_tokens).pow(2.).mean()
         local_loss = ((student_patch_tokens - teacher_patch_tokens).pow(2.).mean(dim=2) * mask).sum() / mask.sum()
 
-        loss = global_loss + local_loss
+        loss = global_loss + local_loss + srl_weight * srl_loss
         normalized_loss = loss / accumulation_steps
         normalized_loss.backward()
 
@@ -146,7 +184,7 @@ def ssl_train_step(student: torch.nn.Module,
         decay = ema_scheduler.step()
         ema_update(teacher.encoder, student.module.encoder, decay=decay)
 
-    return global_loss.item(), local_loss.item()
+    return global_loss.item(), local_loss.item(), srl_loss.item()
 
 
 def run_ssl_experiment(args: argparse.Namespace) -> None:
@@ -197,6 +235,7 @@ def run_ssl_experiment(args: argparse.Namespace) -> None:
                                         num_freq_patches=args.n_mels // args.patch_size).to(local_rank)
     wave_augment = WaveformAugment(sr=args.sr, p_filter=args.aug_p_filter, p_noise=args.aug_p_noise,
                                    snr_db=(args.aug_snr_min, args.aug_snr_max)) if args.wave_aug else None
+    assert not (args.wave_aug and args.srl_weight > 0), "--wave-aug with --srl-weight is not implemented"
     # Model
     student = MLR_Student(input_shape=(args.time_frame_size, args.n_mels),
                           patch_size=(args.patch_size, args.patch_size),
@@ -311,11 +350,11 @@ def run_ssl_experiment(args: argparse.Namespace) -> None:
     # Training Loop
     total_forward_passes = args.optimization_steps * args.grad_accumulation_steps
     start_forward_pass = resume_step * args.grad_accumulation_steps
-    history = {'global_loss': [], 'local_loss': []}
+    history = {'global_loss': [], 'local_loss': [], 'srl_loss': []}
     save_freq = args.save_interval if args.save_interval else args.optimization_steps
     pbar = tqdm(total=args.optimization_steps, initial=resume_step, desc="SSL Pretraining", colour='#87ceeb',
                 disable=not is_rank_zero)
-    temp_g_loss, temp_l_loss = 0.0, 0.0
+    temp_g_loss, temp_l_loss, temp_s_loss = 0.0, 0.0, 0.0
     x = None  # resuming at the last step runs no iteration
 
     for step in range(start_forward_pass, total_forward_passes):
@@ -323,31 +362,35 @@ def run_ssl_experiment(args: argparse.Namespace) -> None:
         x = x.to(local_rank, non_blocking=True)
         is_accumulating = (step + 1) % args.grad_accumulation_steps != 0
 
-        g_loss, l_loss = ssl_train_step(
+        g_loss, l_loss, s_loss = ssl_train_step(
             student=student, teacher=teacher, x=x, optimizer=optimizer, data_transforms=data_transforms,
             scheduler=scheduler, ema_scheduler=ema_scheduler, clip_norm=args.clip_norm,
             mask_ratio=args.mask_ratio, num_views=args.num_views, device=local_rank,
             accumulation_steps=args.grad_accumulation_steps, is_accumulating=is_accumulating,
-            wave_augment=wave_augment
+            wave_augment=wave_augment, srl_weight=args.srl_weight, patch_size=args.patch_size
         )
 
         temp_g_loss += g_loss
         temp_l_loss += l_loss
+        temp_s_loss += s_loss
 
         if not is_accumulating:
             pbar.update(1)
 
             temp_g_loss = temp_g_loss / args.grad_accumulation_steps
             temp_l_loss = temp_l_loss / args.grad_accumulation_steps
+            temp_s_loss = temp_s_loss / args.grad_accumulation_steps
 
             if is_rank_zero:
                 history['global_loss'].append(temp_g_loss)
                 history['local_loss'].append(temp_l_loss)
+                history['srl_loss'].append(temp_s_loss)
 
-                pbar.set_description(
-                    f"Global: {temp_g_loss:.4f} | Local: {temp_l_loss:.4f} | LR: {scheduler.get_last_lr()[0]:.2e}")
+                srl_info = f" | SRL: {temp_s_loss:.4f}" if args.srl_weight > 0 else ""
+                pbar.set_description(f"Global: {temp_g_loss:.4f} | Local: {temp_l_loss:.4f}{srl_info} | "
+                                     f"LR: {scheduler.get_last_lr()[0]:.2e}")
 
-                temp_g_loss, temp_l_loss = 0.0, 0.0
+                temp_g_loss, temp_l_loss, temp_s_loss = 0.0, 0.0, 0.0
 
                 if pbar.n % save_freq == 0 or pbar.n == args.optimization_steps:
                     current_save_path = log_dir / f'step({pbar.n})_{state_save_path}'

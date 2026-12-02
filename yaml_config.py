@@ -84,6 +84,9 @@ def get_ssl_config() -> argparse.Namespace:
     aug_group.add_argument('--aug-p-noise', default=0.5, type=float, help='with --wave-aug: P(noise) per view')
     aug_group.add_argument('--aug-snr-min', default=5., type=float, help='with --wave-aug: noise SNR range (dB)')
     aug_group.add_argument('--aug-snr-max', default=40., type=float)
+    aug_group.add_argument('--srl-weight', default=0., type=float,
+                           help='> 0: SSLAM mixing + source retention loss with this weight; the batch is '
+                                'doubled with the mixtures (halve --batch-size to keep the compute)')
 
     # parse config file first, then we use the ones from command line to override them
     args, _ = parser.parse_known_args()

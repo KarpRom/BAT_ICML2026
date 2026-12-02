@@ -357,3 +357,20 @@ runs:
     config: configs/as20k/as20k_cgp_config.yaml
     init: run:aug_ctrl
     time: "00:20:00"
+
+  # aug_ctrl: 37.12 (+0.05 over the control). SRL: SSLAM's stage-2 mixing + source retention loss
+  # (engine/ssl_trainer.py, from github ta012/SSLAM EAT_pretraining.py): 12 clips + their 12
+  # mixtures (max of spectrograms with the previous clip, except two 240-frame clean-only windows)
+  # = 24 inputs x 16 views, the control's compute. Loss weights as SSLAM (both patch losses 1).
+  - name: srl_ctrl
+    kind: pretrain
+    config: configs/ssl_as2m_continue.yaml
+    gpus: 1
+    overrides: {lr: 1.0e-5, ema_decay_start: 1.0, ema_decay_end: 1.0, srl_weight: 1.0, batch_size: 12}
+    time: "02:35:00"
+
+  - name: srl_ctrl_as20k_cgp
+    kind: finetune
+    config: configs/as20k/as20k_cgp_config.yaml
+    init: run:srl_ctrl
+    time: "00:20:00"
